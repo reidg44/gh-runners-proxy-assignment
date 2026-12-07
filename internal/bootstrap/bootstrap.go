@@ -1,7 +1,7 @@
 // Package bootstrap wires up everything the listener entry points share:
 // the scaleset client and message session (including stale-session recovery),
-// the runner provisioner, the optional adaptive-metrics components, and the
-// scaler itself. cmd/all and cmd/listener differ only in what they run around
+// the runner provisioner, the optional adaptive-metrics components, the
+// optional job-start gate server, and the scaler itself. cmd/all and cmd/listener differ only in what they run around
 // these components, so all construction lives here.
 package bootstrap
 
@@ -10,16 +10,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"time"
 
 	"github.com/actions/scaleset"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/classifier"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/config"
+	"github.com/reidg44/gh-runners-proxy-assignment/internal/gate"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/metrics"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/runner"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/scaler"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/state"
+	"github.com/reidg44/gh-runners-proxy-assignment/internal/units"
 )
 
 const (
@@ -40,6 +44,7 @@ type Components struct {
 
 	sessionClient *scaleset.MessageSessionClient
 	metricsStore  *metrics.Store
+	gateServer    *http.Server
 	logger        *slog.Logger
 }
 
@@ -120,6 +125,22 @@ func Setup(ctx context.Context, cfg *config.Config, store *state.Store, logger *
 	proxyURL := fmt.Sprintf("http://%s%s", prov.GatewayIP(), cfg.Proxy.ListenAddr)
 	logger.Info("proxy URL for runners", "url", proxyURL)
 
+	if err := checkHostResources(ctx, prov, cfg, logger); err != nil {
+		c.Close()
+		return nil, err
+	}
+
+	var gateOpts *scaler.GateOptions
+	if cfg.Gate.Enabled {
+		gateOpts, err = c.startGate(cfg, store, prov.GatewayIP())
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+	} else {
+		logger.Warn("job-start gate disabled: jobs may run under another job class's limits (best-effort routing)")
+	}
+
 	// Initialize adaptive scaling components (if enabled)
 	var metricsCollector metrics.Collector
 	var adjuster *metrics.Adjuster
@@ -146,14 +167,79 @@ func Setup(ctx context.Context, cfg *config.Config, store *state.Store, logger *
 		MetricsCollector: metricsCollector,
 		MetricsStore:     c.metricsStore,
 		Adjuster:         adjuster,
+		Gate:             gateOpts,
 		Logger:           logger,
 	})
 
 	return c, nil
 }
 
-// Close releases the message session and metrics store.
+// startGate binds the gate listener and serves it in the background. It
+// binds before the scaler runs so no runner can call a gate that isn't up.
+func (c *Components) startGate(cfg *config.Config, store *state.Store, gatewayHost string) (*scaler.GateOptions, error) {
+	_, port, err := net.SplitHostPort(cfg.Gate.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("gate.listen_addr %q: %w", cfg.Gate.ListenAddr, err)
+	}
+	ln, err := net.Listen("tcp", cfg.Gate.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("binding gate listener on %s: %w", cfg.Gate.ListenAddr, err)
+	}
+	c.gateServer = &http.Server{
+		Handler:           gate.New(store, cfg.Gate.WaitTimeout, c.logger).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if err := c.gateServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+			c.logger.Error("gate server error", "error", err)
+		}
+	}()
+
+	nanoCPUs, memBytes := cfg.Capacity()
+	opts := &scaler.GateOptions{
+		URL:         "http://" + net.JoinHostPort(gatewayHost, port),
+		WaitTimeout: cfg.Gate.WaitTimeout,
+		Capacity:    state.Capacity{NanoCPUs: nanoCPUs, MemoryBytes: memBytes},
+	}
+	c.logger.Info("job-start gate listening",
+		"addr", cfg.Gate.ListenAddr,
+		"url_for_runners", opts.URL,
+		"wait_timeout", cfg.Gate.WaitTimeout,
+		"host_capacity_enforced", cfg.Runner.HostCapacity != nil,
+	)
+	return opts, nil
+}
+
+// checkHostResources fails startup when a profile asks for more CPUs than
+// Docker has: Docker rejects such limits at create and at update, so a job
+// classified into that profile could never run. It also logs Docker's
+// totals as a reference for runner.host_capacity.
+func checkHostResources(ctx context.Context, prov *runner.Provisioner, cfg *config.Config, logger *slog.Logger) error {
+	hostCPUs, hostMem, err := prov.HostResources(ctx)
+	if err != nil {
+		return err
+	}
+	logger.Info("docker host resources", "cpus", hostCPUs, "memory", units.FormatMemory(float64(hostMem)))
+	hostNano := int64(hostCPUs) * 1e9
+	for _, np := range cfg.OrderedProfiles {
+		for _, v := range []string{np.Profile.CPUs, np.Profile.MaxCPUs} {
+			if v == "" {
+				continue
+			}
+			if n, _ := units.ParseCPU(v); n > hostNano {
+				return fmt.Errorf("profile %q CPU limit %s exceeds the %d CPUs Docker has", np.Name, v, hostCPUs)
+			}
+		}
+	}
+	return nil
+}
+
+// Close stops the gate server and releases the message session and metrics
+// store.
 func (c *Components) Close() {
+	if c.gateServer != nil {
+		_ = c.gateServer.Close()
+	}
 	if c.sessionClient != nil {
 		c.logger.Info("closing message session")
 		_ = c.sessionClient.Close(context.Background())

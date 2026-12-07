@@ -154,7 +154,10 @@ jobs:
             fi
             # Runner names encode the profile they were provisioned for
             # (runner-<profile>-<jobid>); a class disagreement means GitHub
-            # routed the job to a runner provisioned for the other class.
+            # gave the job to a runner provisioned for the other class.
+            # Reported, not failed: with the job-start gate on, the listener
+            # resizes that container before the first step, so the name says
+            # nothing about the limits. Limit mismatches stay a hard failure.
             JOB_CLASS="low-cpu"; [[ "$JOB" == high-cpu* ]] && JOB_CLASS="high-cpu"
             if [[ "$RUNNER" != "runner-${JOB_CLASS}-"* ]]; then
               ROW_STATUS="$ROW_STATUS, misrouted"
@@ -193,7 +196,7 @@ jobs:
             echo "| Jobs dispatched | $TOTAL |"
             echo "| Jobs reporting results | $REPORTED |"
             echo "| Limit mismatches | $MISMATCH |"
-            echo "| Misrouted (wrong runner class) | $MISROUTED |"
+            echo "| Misrouted by name (resized by the gate when on; not a failure) | $MISROUTED |"
             echo "| Non-success job conclusions | $NOT_SUCCESS |"
             echo "| Worst queue wait | ${MAX_QUEUE}s (limit ${QUEUE_LIMIT}s) |"
             echo "| Mean queue wait | ${AVG_QUEUE}s |"

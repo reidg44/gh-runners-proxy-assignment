@@ -4,8 +4,16 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"time"
 
+	"github.com/reidg44/gh-runners-proxy-assignment/internal/units"
 	"gopkg.in/yaml.v3"
+)
+
+// Gate defaults, applied when the gate section omits them.
+const (
+	DefaultGateListenAddr  = ":8081"
+	DefaultGateWaitTimeout = 180 * time.Second
 )
 
 // Config is the top-level configuration.
@@ -16,6 +24,7 @@ type Config struct {
 	DefaultProfile string              `yaml:"default_profile"`
 	Proxy          ProxyConfig         `yaml:"proxy"`
 	Adaptive       AdaptiveConfig      `yaml:"adaptive"`
+	Gate           GateConfig          `yaml:"gate"`
 
 	// OrderedProfiles is populated after loading for deterministic matching.
 	OrderedProfiles []NamedProfile `yaml:"-"`
@@ -32,6 +41,26 @@ type RunnerConfig struct {
 	Image      string `yaml:"image"`
 	MaxRunners int    `yaml:"max_runners"`
 	WorkFolder string `yaml:"work_folder"`
+	// HostCapacity caps the summed CPU/memory limits of all runners. When
+	// set, the job-start gate waits for room before growing a container.
+	// Unset means no cap: profile limits are ceilings, not reservations, so
+	// they normally add up to more than the host has.
+	HostCapacity *HostCapacity `yaml:"host_capacity"`
+}
+
+// HostCapacity is the allocatable CPU and memory for all runners together.
+type HostCapacity struct {
+	CPUs   string `yaml:"cpus"`
+	Memory string `yaml:"memory"`
+}
+
+// GateConfig configures the job-start gate: a runner hook holds each job
+// before its first step until the listener has resized the container to the
+// job GitHub actually assigned.
+type GateConfig struct {
+	Enabled     bool          `yaml:"enabled"`
+	ListenAddr  string        `yaml:"listen_addr"`
+	WaitTimeout time.Duration `yaml:"wait_timeout"`
 }
 
 type Profile struct {
@@ -75,12 +104,22 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 
+	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 
 	cfg.buildOrderedProfiles()
 	return &cfg, nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.Gate.ListenAddr == "" {
+		c.Gate.ListenAddr = DefaultGateListenAddr
+	}
+	if c.Gate.WaitTimeout == 0 {
+		c.Gate.WaitTimeout = DefaultGateWaitTimeout
+	}
 }
 
 func (c *Config) validate() error {
@@ -118,6 +157,17 @@ func (c *Config) validate() error {
 		if p.Memory == "" {
 			return fmt.Errorf("profile %q must specify memory", name)
 		}
+		if err := validateProfileUnits(name, p); err != nil {
+			return err
+		}
+	}
+	if c.Gate.Enabled && c.Gate.WaitTimeout <= 0 {
+		return fmt.Errorf("gate.wait_timeout must be positive")
+	}
+	if hc := c.Runner.HostCapacity; hc != nil {
+		if err := c.validateHostCapacity(hc); err != nil {
+			return err
+		}
 	}
 	if c.Proxy.ListenAddr == "" {
 		return fmt.Errorf("proxy.listen_addr is required")
@@ -137,6 +187,71 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// validateProfileUnits checks that a profile's resource strings parse.
+func validateProfileUnits(name string, p *Profile) error {
+	if _, err := units.ParseCPU(p.CPUs); err != nil {
+		return fmt.Errorf("profile %q cpus: %w", name, err)
+	}
+	if _, err := units.ParseMemory(p.Memory); err != nil {
+		return fmt.Errorf("profile %q memory: %w", name, err)
+	}
+	if p.MaxCPUs != "" {
+		if _, err := units.ParseCPU(p.MaxCPUs); err != nil {
+			return fmt.Errorf("profile %q max_cpus: %w", name, err)
+		}
+	}
+	if p.MaxMemory != "" {
+		if _, err := units.ParseMemory(p.MaxMemory); err != nil {
+			return fmt.Errorf("profile %q max_memory: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validateHostCapacity checks that host_capacity parses and that every
+// profile's baseline and ceiling fit inside it: a single runner that can
+// never fit would wait at the gate until it times out.
+func (c *Config) validateHostCapacity(hc *HostCapacity) error {
+	capCPU, err := units.ParseCPU(hc.CPUs)
+	if err != nil || capCPU <= 0 {
+		return fmt.Errorf("runner.host_capacity.cpus must be a positive CPU count (got %q)", hc.CPUs)
+	}
+	capMem, err := units.ParseMemory(hc.Memory)
+	if err != nil || capMem <= 0 {
+		return fmt.Errorf("runner.host_capacity.memory must be a positive size (got %q)", hc.Memory)
+	}
+	for name, p := range c.Profiles {
+		for _, v := range []string{p.CPUs, p.MaxCPUs} {
+			if v == "" {
+				continue
+			}
+			if n, _ := units.ParseCPU(v); n > capCPU {
+				return fmt.Errorf("profile %q CPU limit %s exceeds runner.host_capacity.cpus %s", name, v, hc.CPUs)
+			}
+		}
+		for _, v := range []string{p.Memory, p.MaxMemory} {
+			if v == "" {
+				continue
+			}
+			if n, _ := units.ParseMemory(v); n > capMem {
+				return fmt.Errorf("profile %q memory limit %s exceeds runner.host_capacity.memory %s", name, v, hc.Memory)
+			}
+		}
+	}
+	return nil
+}
+
+// Capacity returns host_capacity as NanoCPUs and bytes; zero values (no
+// host_capacity) mean unlimited. Values were validated at load.
+func (c *Config) Capacity() (nanoCPUs, memoryBytes int64) {
+	if c.Runner.HostCapacity == nil {
+		return 0, 0
+	}
+	nanoCPUs, _ = units.ParseCPU(c.Runner.HostCapacity.CPUs)
+	memoryBytes, _ = units.ParseMemory(c.Runner.HostCapacity.Memory)
+	return nanoCPUs, memoryBytes
 }
 
 func (c *Config) buildOrderedProfiles() {

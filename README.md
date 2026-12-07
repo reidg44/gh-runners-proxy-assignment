@@ -8,16 +8,17 @@ GitHub Actions matrix workflows with self-hosted runners randomly assign jobs to
 
 ## Solution
 
-This project sits between GitHub and the runners. It listens for job events via the [actions/scaleset SDK](https://github.com/actions/scaleset), classifies each job by its display name using glob patterns, and provisions a JIT (just-in-time) Docker container with the right CPU/memory limits. An HTTP CONNECT proxy logs all runner-to-GitHub traffic with runner/profile identification.
+This project sits between GitHub and the runners. It listens for job events via the [actions/scaleset SDK](https://github.com/actions/scaleset), classifies each job by its display name using glob patterns, and provisions a JIT (just-in-time) Docker container with the right CPU/memory limits. Because GitHub can still hand any queued job to any idle runner, a **job-start gate** holds each job before its first step until the listener has resized the container to the job that actually landed there — so no step runs under another job class's limits. An HTTP CONNECT proxy logs all runner-to-GitHub traffic with runner/profile identification.
 
 ### How it works
 
 1. GitHub sends a `JobAssigned` message for each queued job
 2. The **classifier** matches the job's display name against glob patterns in `config.yaml` (e.g., `high-cpu*` → 4 CPUs, `low-cpu*` → 1 CPU)
 3. The **scaler** generates a JIT runner config and starts a Docker container with the matching resource profile
-4. The runner registers with GitHub, executes its job, and exits
-5. The **proxy** intercepts all HTTPS traffic from runners, identifying each by container IP and logging the runner name, profile, and target host
-6. On job completion, the container is stopped and removed
+4. The runner registers with GitHub and receives *a* queued job — not necessarily the one it was provisioned for
+5. The runner's **job-start hook** calls the gate and waits. When `JobStarted` names the job the runner really got, the scaler resizes the container to that job's profile (`docker update`) if needed, then releases the hook. The job's steps run under the right limits, or the job fails loudly with the gate's reason
+6. The **proxy** intercepts all HTTPS traffic from runners, identifying each by container IP and logging the runner name, profile, and target host
+7. On job completion, metrics are recorded under the job that actually ran, and the container is stopped and removed
 
 ### Architecture
 
@@ -33,9 +34,12 @@ GitHub Actions
        ▼
 ┌─────────────┐    JIT config + docker create
 │  Runner      │──────────────────────────────►  Docker containers
-│  Provisioner │                                 (CPU/mem limits)
-└──────────────┘                                      │
-                                                      │ HTTPS traffic
+│  Provisioner │◄── docker update (resize) ──┐   (CPU/mem limits)
+└──────────────┘                             │        │      │
+                                   ┌─────────┴──┐     │      │ job-start hook:
+                                   │ Job-start  │◄────┼──────┘ POST /v1/gate,
+                                   │ gate :8081 │     │        waits for JobStarted
+                                   └────────────┘     │ HTTPS traffic
                                                       ▼
                                                 ┌───────────┐
                                                 │  HTTP      │
@@ -56,9 +60,11 @@ internal/
   classifier/              Job display name → profile matching (glob)
   config/                  YAML config loading and validation
   dockerutil/              Shared Docker client and ID helpers
+  gate/                    Job-start gate HTTP server (POST /v1/gate)
   metrics/                 Adaptive scaling: usage history (SQLite), collector, adjuster
   proxy/                   HTTP CONNECT proxy with runner identification
-  runner/                  Docker container lifecycle (create, stop, network)
+  runner/                  Docker container lifecycle (create, resize, stop, network)
+    hooks/job-started.sh   Embedded job-start hook copied into each runner
   scaler/                  Custom message loop, job dispatch, reconciliation
   state/                   Thread-safe runner state store
   units/                   CPU/memory string parsing and formatting
@@ -88,6 +94,9 @@ runner:
   image: "ghcr.io/actions/actions-runner:latest"
   max_runners: 6
   work_folder: "_work"
+  # host_capacity:       # optional cap on the sum of all runners' limits
+  #   cpus: "12"
+  #   memory: "7.5g"
 
 profiles:
   high-cpu:
@@ -106,6 +115,11 @@ default_profile: "low-cpu"
 proxy:
   listen_addr: ":8080"
 
+gate:
+  enabled: true          # false = best-effort routing (no hook, no resize)
+  listen_addr: ":8081"
+  wait_timeout: 180s     # longest a job waits for JobStarted (+ capacity)
+
 adaptive:
   enabled: true
   db_path: "metrics.db"
@@ -118,6 +132,10 @@ adaptive:
 ```
 
 **Profiles** are checked in alphabetical order of profile name (YAML map order is not preserved). First matching glob wins. Jobs that don't match any pattern get the `default_profile`.
+
+**Job-start gate** (`gate.enabled`) makes routing a guarantee about limits. GitHub can't be told to give a JIT runner a specific job, so under queue pressure a runner provisioned for a low-cpu job often receives a high-cpu one (17% of jobs in a 60-job stress run). With the gate on, every runner container gets `ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/gh-proxy/job-started.sh`. GitHub runs that hook before the job's first step; it calls `POST /v1/gate` on the listener (with a per-runner token) and blocks. When the `JobStarted` message names the job the runner actually received, the scaler classifies it, applies the adaptive adjustment, resizes the container with `docker update` if its limits differ, and answers the hook. A non-200 answer (timeout waiting for `JobStarted`, Docker error, no host capacity, listener down) makes the hook exit 1, and GitHub fails the job without running any step. The hook's output appears under **Set up runner** in each job log. Containers are created with `memory-swap` equal to `memory`, so memory can be raised in place and runners don't swap.
+
+**Host capacity** (`runner.host_capacity`, optional) caps the sum of all runners' CPU and memory limits. When set, a resize that grows a container past the cap waits (up to `gate.wait_timeout`) for completions to free room, then fails the job loudly. Leave it unset when profile limits are ceilings rather than reservations (the shipped config's limits add up to far more than the 7.75GiB Docker VM). Independently, startup fails if any profile's `cpus`/`max_cpus` exceeds the CPUs Docker reports, because Docker rejects such limits.
 
 **Adaptive scaling** (`adaptive.enabled`) records each job's CPU/memory usage in a SQLite database (`db_path`), keyed by job display name. At provisioning time, once a job name has `history_window` runs recorded, it averages their utilization (CPU used vs allocated, peak memory vs allocated) and multiplies the last allocation by `scale_factor` when the average is above `scale_up_threshold`, or divides it when below `scale_down_threshold`. CPU and memory scale independently. The profile's `cpus`/`memory` are the floor; `max_cpus`/`max_memory` (per profile, then global) are the ceiling. Runner containers stay alive 15s after the job so the collector can read their cgroup files.
 
@@ -244,9 +262,9 @@ Each hypothesized scale failure maps to a measured signal:
 
 | Failure mode | Where it shows up |
 |---|---|
-| Misrouting (jobs aren't pinned to runners; GitHub hands any queued job to any idle runner) | Gate: limit-mismatch count + misrouted count (job class vs `runner.name` class) |
+| Misrouting (jobs aren't pinned to runners; GitHub hands any queued job to any idle runner) | Gate: limit-mismatch count (hard failure) + misrouted-by-name count (report only: with the job-start gate on, those runners were resized). Harness: `misroute=true` / `resized=true` counts and gate wait times from the listener log |
 | Serial provisioning latency (each JobAssigned does a GitHub API call + 3 Docker calls on the message loop) | Gate: per-job queue wait (`started_at − created_at`); fails past `max_queue_minutes` |
-| Reconciliation over-provisioning (the reconcile loop has no `max_runners` cap) | Harness: peak concurrent containers vs `max_runners` from `containers.csv` |
+| Over-provisioning past `max_runners` (the broker can over-assign; the scaler defers jobs past the cap and caps reconcile) | Harness: peak concurrent containers vs `max_runners` from `containers.csv` |
 | Starvation/deadlock at saturation (capacity stuck while async cleanup lags) | Jobs never start → run hangs → harness `E2E_TIMEOUT` cancels and fails |
 | Container leaks after completion storms | Harness teardown reports leftover containers on the runner network |
 
@@ -264,12 +282,32 @@ say which limit was hit. `test-stress` is intentionally not part of
   with the wrong profile's limits (symmetric high/low swaps). Runs that
   route perfectly do so because wave size happens to align with the
   high-cpu interleave; the single-label classify-and-provision design is
-  probabilistic, not guaranteed, once jobs queue.
+  probabilistic, not guaranteed, once jobs queue. **Fixed by the job-start
+  gate** (see Configuration): swaps still happen, but the swapped container
+  is resized before the first step, so limit mismatches drop to zero.
 - *`max_runners` must be sized to real host memory.* Each runner container
   uses ~500-700MB of the Docker VM regardless of its profile limits.
   Oversubscribing the VM (10 runners on 7.75GiB) doesn't error — every job
-  silently runs 3-10x slower. There is no admission control tied to host
-  capacity.
+  silently runs 3-10x slower. `runner.host_capacity` adds opt-in admission
+  control on summed limits at gate time; `max_runners` is still the
+  control for real per-runner overhead.
+- *The listener must report total capacity.* Polling with the remaining
+  capacity (`max_runners` − active) sends 0 whenever every slot is busy, and
+  the broker then withholds all messages — `JobStarted` included — until a
+  completion or a ~50s long-poll timeout. With the job-start gate this
+  stalled every held job 35-45s (2026-12-07). The scaler now sends the total
+  `max_runners`, like the SDK's own listener.
+- *The broker can assign past that capacity.* With the total sent, the
+  broker assigned 8 jobs against a capacity of 6 at startup, and the harness
+  saw 8 concurrent containers (2026-12-07). The scaler now enforces
+  `max_runners` itself: a job assigned while every slot is busy is
+  *deferred* (log: `job deferred: at max_runners`) and gets the next free
+  slot (`admitting deferred job`); the Statistics reconcile is capped the
+  same way.
+- *At saturation, the last slot's job can wait 12-23s at the gate.* The
+  broker holds that runner's `JobStarted` until the next completion. The
+  job still gets correct limits. Sending `max_runners + 1` as the capacity
+  header made it worse, so the header stays at `max_runners`.
 - *Container stop latency gates slot turnover.* The runner command traps
   SIGTERM so `docker stop` returns in ~1s; without it every completion
   held a capacity slot for Docker's full 10s SIGKILL timeout, capping
@@ -277,22 +315,26 @@ say which limit was hit. `test-stress` is intentionally not part of
 
 ### Verifying correct routing
 
-Check the logs for profile assignments. The e2e harness saves the log as
-`.e2e/<timestamp>-<workflow>/gh-proxy.log`; when running by hand, capture
-stdout (`./bin/gh-proxy --config config.yaml | tee gh-proxy.log`).
+Check the logs for bind outcomes. The e2e harness saves the log as
+`.e2e/<timestamp>-<workflow>/gh-proxy.log` and prints these counts in its
+summary; when running by hand, capture stdout
+(`./bin/gh-proxy --config config.yaml | tee gh-proxy.log`).
 
 ```bash
-# Every completed job shows its runner name and profile
-grep "job completed.*result=succeeded" gh-proxy.log
+# One line per job: the runner, what it was provisioned for, the job it
+# actually got, and the limits that job runs under
+grep 'msg="runner bound"' gh-proxy.log
 
-# Verify high-cpu jobs always land on high-cpu runners
-grep "job completed.*high-cpu.*result=succeeded" gh-proxy.log
-# Should show: runner_name=runner-high-cpu-*
+# Jobs that landed on a runner provisioned for the other class (resized=true
+# shows the gate fixed the limits before the first step)
+grep 'msg="runner bound".*misroute=true' gh-proxy.log
 
-# Verify low-cpu jobs always land on low-cpu runners
-grep "job completed.*low-cpu.*result=succeeded" gh-proxy.log
-# Should show: runner_name=runner-low-cpu-*
+# Should be empty: binds that failed and the jobs the gate failed
+grep -E 'msg="(runner bind failed|gate failed)"' gh-proxy.log
 ```
+
+Each job's **Set up runner** step also shows the gate's answer, e.g.
+`gh-proxy gate: {"job":"high-cpu-1","cpus":"4","memory":"8g","resized":true,...}`.
 
 The proxy also logs every HTTPS tunnel with runner identification:
 
@@ -421,6 +463,8 @@ Without the proxy, we'd have no way to verify that our resource-aware provisioni
 ## Key Design Decisions
 
 **Custom message loop instead of `listener.Run()`** — When this was built (SDK v0.1.0), the built-in listener only exposed `HandleDesiredRunnerCount(count int)`, which gives a number, not per-job details. We use `MessageSessionClient.GetMessage()` directly to inspect `JobDisplayName` from each `JobAssigned` message and classify jobs before provisioning. Since SDK v0.5.0, `listener.Run()` passes the whole message to `Scaler.Scale`, so the custom loop could now be replaced; it hasn't been. The loop does not call `AcquireJobs` on `JobAvailable` messages.
+
+**Job-start gate instead of job-to-runner binding** — The scaleset API can't tie a JIT runner to a job (`RunnerScaleSetJitRunnerSetting` has only a name and work folder), and job acquisition is per scale set, so with one shared label any runner may receive any queued job. Rather than fight that, the gate makes the runner fit the job: the documented `ACTIONS_RUNNER_HOOK_JOB_STARTED` hook runs before the first step, and `docker update` changes cgroup limits in place. Every step runs after the resize or not at all. Classification still happens at provision time, so most binds are no-ops; only swapped jobs pay for a resize. Design and alternatives: `docs/superpowers/specs/2026-12-07-guaranteed-job-routing-design.md`.
 
 **Statistics-based reconciliation** — GitHub may assign a different job to a runner than the one from the `JobAssigned` message (JIT configs don't lock runners to specific jobs). The scaler uses `Statistics.TotalAssignedJobs` from each message to detect orphaned jobs and provision additional runners to fill the gap.
 

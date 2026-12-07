@@ -11,6 +11,13 @@ runner:
   # thrash the VM and every job slows 3-10x with no error anywhere.
   max_runners: 6
   work_folder: "_work"
+  # Optional cap on the SUM of all runners' CPU/memory limits, enforced when
+  # the job-start gate grows a container (it waits for room, then fails the
+  # job loudly). Leave unset unless you size limits as reservations: here the
+  # profile limits are ceilings that add up to more than the 7.75GiB VM.
+  # host_capacity:
+  #   cpus: "12"
+  #   memory: "7.5g"
 
 profiles:
   high-cpu:
@@ -28,6 +35,14 @@ default_profile: "low-cpu"
 
 proxy:
   listen_addr: ":8080"
+
+# Job-start gate: a runner hook holds each job before its first step until the
+# listener has resized the container to the job GitHub actually assigned, so no
+# step runs under another job class's limits. false = best-effort routing.
+gate:
+  enabled: true
+  listen_addr: ":8081"
+  wait_timeout: 180s   # longest a job waits for JobStarted (+ capacity)
 
 adaptive:
   enabled: true
