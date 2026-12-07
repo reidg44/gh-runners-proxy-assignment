@@ -7,10 +7,10 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -172,10 +172,10 @@ func systemInfo(scaleSetID int) scaleset.SystemInfo {
 }
 
 // isSessionConflict reports whether err is the 409 returned when another
-// listener holds the scale set's message session. The SDK exposes no typed
-// conflict error, so this string match is the only detection available.
+// listener holds the scale set's message session. The SDK (v0.5.0+) wraps
+// every 409 response in scaleset.ConflictError.
 func isSessionConflict(err error) bool {
-	return strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "Conflict")
+	return errors.Is(err, scaleset.ConflictError)
 }
 
 func getOrCreateScaleSet(ctx context.Context, client *scaleset.Client, cfg *config.Config, runnerGroupID int, logger *slog.Logger) (*scaleset.RunnerScaleSet, error) {

@@ -52,15 +52,25 @@ cmd/
   listener/main.go         Listener-only entry point
   proxy/main.go            Proxy-only entry point
 internal/
+  bootstrap/               Shared wiring: scaleset client/session, provisioner, scaler
   classifier/              Job display name → profile matching (glob)
   config/                  YAML config loading and validation
+  dockerutil/              Shared Docker client and ID helpers
+  metrics/                 Adaptive scaling: usage history (SQLite), collector, adjuster
   proxy/                   HTTP CONNECT proxy with runner identification
   runner/                  Docker container lifecycle (create, stop, network)
   scaler/                  Custom message loop, job dispatch, reconciliation
   state/                   Thread-safe runner state store
+  units/                   CPU/memory string parsing and formatting
+scripts/e2e.sh             End-to-end test harness (`just e2e`)
 config.yaml                Job-to-profile mapping configuration
-.github/workflows/
-  test-case-10.yaml        10-job matrix workflow (1 high-cpu at #4, 9 low-cpu)
+justfile                   Build, test, lint, run, and e2e recipes
+.github/
+  actions/read-limits/     Composite action: read cgroup CPU/memory limits
+  workflows/
+    test-case-10.yaml          10-job matrix (1 high-cpu at #4, 9 low-cpu)
+    test-adaptive-scaling.yaml Two-phase adaptive scaling test
+    test-stress.yaml           Scale probe that oversubscribes max_runners
 ```
 
 ## Configuration
@@ -76,7 +86,7 @@ github:
 
 runner:
   image: "ghcr.io/actions/actions-runner:latest"
-  max_runners: 10
+  max_runners: 6
   work_folder: "_work"
 
 profiles:
@@ -84,6 +94,8 @@ profiles:
     cpus: "4"
     memory: "8g"
     match_patterns: ["high-cpu*"]
+    max_cpus: "8"        # optional per-profile ceiling for adaptive scaling
+    max_memory: "16g"
   low-cpu:
     cpus: "1"
     memory: "2g"
@@ -93,38 +105,51 @@ default_profile: "low-cpu"
 
 proxy:
   listen_addr: ":8080"
+
+adaptive:
+  enabled: true
+  db_path: "metrics.db"
+  scale_up_threshold: 0.80
+  scale_down_threshold: 0.30
+  scale_factor: 1.5
+  history_window: 1
+  max_cpus: "16"
+  max_memory: "32g"
 ```
 
-**Profiles** are matched in the order they appear. First matching glob wins. Jobs that don't match any pattern get the `default_profile`.
+**Profiles** are checked in alphabetical order of profile name (YAML map order is not preserved). First matching glob wins. Jobs that don't match any pattern get the `default_profile`.
+
+**Adaptive scaling** (`adaptive.enabled`) records each job's CPU/memory usage in a SQLite database (`db_path`), keyed by job display name. At provisioning time, once a job name has `history_window` runs recorded, it averages their utilization (CPU used vs allocated, peak memory vs allocated) and multiplies the last allocation by `scale_factor` when the average is above `scale_up_threshold`, or divides it when below `scale_down_threshold`. CPU and memory scale independently. The profile's `cpus`/`memory` are the floor; `max_cpus`/`max_memory` (per profile, then global) are the ceiling. Runner containers stay alive 15s after the job so the collector can read their cgroup files.
 
 ## Prerequisites
 
-- **Docker** — must be running (the devcontainer uses docker-in-docker)
-- **Go 1.22+** — included in the devcontainer
-- **GitHub PAT** — with `repo` and `admin:org` scopes, stored in `.env` as `GH_TOKEN`
-
-The devcontainer is pre-configured with Go, Docker-in-Docker, and privileged mode. Opening this repo in VS Code with the Dev Containers extension will set everything up.
+- **Docker** — must be running
+- **Go** — `go.mod` requires Go 1.27.3; any Go 1.21+ install downloads that toolchain automatically (`GOTOOLCHAIN=auto`)
+- **[just](https://github.com/casey/just)** — runs the project recipes (`just` lists them)
+- **[gh](https://cli.github.com/)** — authenticated; the e2e harness uses it to dispatch workflows
+- **[prek](https://prek.j178.dev/)** — git hooks (`prek install`); `just lint` runs them
+- **GitHub PAT** — fine-grained, scoped to the target repository, with **Administration: Read and write** (Metadata: Read is added automatically). Stored in `.env` as `GH_TOKEN` (`cp .env.example .env`, then fill it in)
 
 ## Building
 
 ```bash
-go build -o bin/gh-proxy ./cmd/all
+just build        # go build -o bin/gh-proxy ./cmd/all
 ```
 
 ## Running
 
 ```bash
-# Set the GitHub token
-export GITHUB_TOKEN=$(grep GH_TOKEN .env | cut -d= -f2)
+just run          # builds, then starts the combined listener + proxy with GH_TOKEN from .env
 
-# Start the combined listener + proxy
+# Or by hand:
+export GITHUB_TOKEN=$(grep GH_TOKEN .env | cut -d= -f2)
 ./bin/gh-proxy --config config.yaml
 ```
 
-The system will:
+Logs go to stdout. The system will:
 1. Start the HTTP CONNECT proxy on the configured port (`:8080`)
 2. Connect to GitHub and create/reuse a runner scale set
-3. Pull the runner Docker image
+3. Pull the runner Docker image if it isn't present locally
 4. Create a dedicated bridge network (`gh-proxy-runners`)
 5. Begin polling for job messages
 
@@ -203,7 +228,7 @@ gh run watch
 Where `test-case-10` proves correctness at comfortable scale, `test-stress`
 deliberately oversubscribes the system to find where it degrades. Defaults:
 30 mixed-profile jobs (3 high-cpu evenly interleaved) against
-`max_runners: 10` — a 3× oversubscription that forces queueing. Jobs sleep
+`max_runners: 6` — a 5× oversubscription that forces queueing. Jobs sleep
 rather than burn CPU: the stress target is the control plane (provisioning
 throughput, routing, capacity accounting), not the host, so it runs fine on
 a laptop. Idle jobs also keep the adaptive adjuster at its baseline floor,
@@ -252,18 +277,20 @@ say which limit was hit. `test-stress` is intentionally not part of
 
 ### Verifying correct routing
 
-Check the logs for profile assignments:
+Check the logs for profile assignments. The e2e harness saves the log as
+`.e2e/<timestamp>-<workflow>/gh-proxy.log`; when running by hand, capture
+stdout (`./bin/gh-proxy --config config.yaml | tee gh-proxy.log`).
 
 ```bash
 # Every completed job shows its runner name and profile
-grep "job completed.*result=succeeded" /tmp/gh-proxy.log
+grep "job completed.*result=succeeded" gh-proxy.log
 
 # Verify high-cpu jobs always land on high-cpu runners
-grep "job completed.*high-cpu.*result=succeeded" /tmp/gh-proxy.log
+grep "job completed.*high-cpu.*result=succeeded" gh-proxy.log
 # Should show: runner_name=runner-high-cpu-*
 
 # Verify low-cpu jobs always land on low-cpu runners
-grep "job completed.*low-cpu.*result=succeeded" /tmp/gh-proxy.log
+grep "job completed.*low-cpu.*result=succeeded" gh-proxy.log
 # Should show: runner_name=runner-low-cpu-*
 ```
 
@@ -276,7 +303,8 @@ CONNECT tunnel runner_name=runner-high-cpu-xxx profile=high-cpu target=github.co
 ### Running unit tests
 
 ```bash
-go test ./internal/...
+just test         # go test ./...
+just lint         # go vet + prek hooks
 ```
 
 ## How the Proxy Works
@@ -323,6 +351,8 @@ http_proxy=http://172.18.0.1:8080
 HTTPS_PROXY=http://172.18.0.1:8080
 HTTP_PROXY=http://172.18.0.1:8080
 ```
+
+On Docker Desktop (macOS/Windows) the bridge gateway doesn't route to the host, so containers get `http://host.docker.internal:8080` instead (`Provisioner.GatewayIP`). There, connections reach the proxy from `127.0.0.1`, not the container IP, so most tunnels log as `CONNECT tunnel (unknown runner)`. Source-IP identification works fully only on Linux hosts.
 
 This forces **all** HTTP/HTTPS traffic from every runner through our proxy. The runner doesn't know it's being proxied — it just follows standard proxy environment variables that virtually all HTTP clients respect.
 
@@ -378,7 +408,7 @@ Scaler                          State Store                       Proxy
   │  ──── Remove(name) ───────────► │                               │
 ```
 
-The store tracks each runner's full lifecycle: idle (provisioned, waiting for job), busy (executing a job), and completed (job finished). This allows the proxy to identify runners at any point during their lifecycle.
+The store tracks each runner from provisioning until its container is gone: idle (provisioned, waiting for a job), then busy (executing a job). When the job completes, the runner is removed once its container has stopped. This lets the proxy identify a runner at any point while its container exists.
 
 ### Why This Matters
 
@@ -390,7 +420,7 @@ Without the proxy, we'd have no way to verify that our resource-aware provisioni
 
 ## Key Design Decisions
 
-**Custom message loop instead of `listener.Run()`** — The SDK's built-in listener only exposes `HandleDesiredRunnerCount(count int)`, which gives a number, not per-job details. We use `MessageSessionClient.GetMessage()` directly to inspect `JobDisplayName` from each `JobAssigned` message and classify jobs before provisioning.
+**Custom message loop instead of `listener.Run()`** — When this was built (SDK v0.1.0), the built-in listener only exposed `HandleDesiredRunnerCount(count int)`, which gives a number, not per-job details. We use `MessageSessionClient.GetMessage()` directly to inspect `JobDisplayName` from each `JobAssigned` message and classify jobs before provisioning. Since SDK v0.5.0, `listener.Run()` passes the whole message to `Scaler.Scale`, so the custom loop could now be replaced; it hasn't been. The loop does not call `AcquireJobs` on `JobAvailable` messages.
 
 **Statistics-based reconciliation** — GitHub may assign a different job to a runner than the one from the `JobAssigned` message (JIT configs don't lock runners to specific jobs). The scaler uses `Statistics.TotalAssignedJobs` from each message to detect orphaned jobs and provision additional runners to fill the gap.
 
