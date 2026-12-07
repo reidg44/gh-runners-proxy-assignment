@@ -21,43 +21,16 @@ jobs:
           - low-cpu-9
     name: ${{ matrix.job-name }}
     steps:
-      - name: Report resources
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read resource limits
+        id: limits
+        uses: ./.github/actions/read-limits
+
+      - name: Validate against expected profile
         run: |
-          # Detect CPU limit from cgroups
-          if [ -f /sys/fs/cgroup/cpu.max ]; then
-            read QUOTA PERIOD < /sys/fs/cgroup/cpu.max
-            if [ "$QUOTA" != "max" ]; then
-              CPUS=$(awk "BEGIN {printf \"%.1f\", $QUOTA / $PERIOD}")
-            else
-              CPUS=$(nproc)
-            fi
-          elif [ -f /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]; then
-            QUOTA=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)
-            PERIOD=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)
-            if [ "$QUOTA" != "-1" ]; then
-              CPUS=$(awk "BEGIN {printf \"%.1f\", $QUOTA / $PERIOD}")
-            else
-              CPUS=$(nproc)
-            fi
-          else
-            CPUS=$(nproc)
-          fi
-
-          # Detect memory limit from cgroups
-          if [ -f /sys/fs/cgroup/memory.max ]; then
-            MEM_BYTES=$(cat /sys/fs/cgroup/memory.max)
-            if [ "$MEM_BYTES" = "max" ]; then
-              MEM_DISPLAY="unlimited"
-            else
-              MEM_DISPLAY="$(awk "BEGIN {printf \"%.1f GB\", $MEM_BYTES / 1073741824}")"
-            fi
-          elif [ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
-            MEM_BYTES=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)
-            MEM_DISPLAY="$(awk "BEGIN {printf \"%.1f GB\", $MEM_BYTES / 1073741824}")"
-          else
-            MEM_DISPLAY="unknown"
-          fi
-
+          CPUS="${{ steps.limits.outputs.cpus }}"
+          MEM_DISPLAY="${{ steps.limits.outputs.mem_display }}"
           RUNNER_NAME=$(hostname)
           JOB_NAME="${{ matrix.job-name }}"
 
@@ -89,7 +62,7 @@ jobs:
           echo "Job: $JOB_NAME | Runner: $RUNNER_NAME | CPUs: $CPUS | Memory: $MEM_DISPLAY"
 
       - name: Upload results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: results-${{ matrix.job-name }}
           path: results-${{ matrix.job-name }}.txt
@@ -100,7 +73,7 @@ jobs:
     name: summary
     steps:
       - name: Download all results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: results-*
           merge-multiple: true

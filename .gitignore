@@ -230,6 +230,31 @@ pyrightconfig.json
 
 # Custom rules (everything added below won't be overriden by 'Generate .gitignore File' if you use 'Update' option)
 
+### dotenv ###
+.env
+
+# Secrets & credentials — the generator above does NOT cover these
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.keystore
+credentials.json
+service-account*.json
+*_rsa
+*_ed25519
+
+# Per-user agent settings
+.claude/settings.local.json
+
+# Playwright MCP output (screenshots, traces)
+.playwright-mcp/
+
+# MITM probe output (generated CA material)
+.mitm/
+
 ### Go ###
 bin/
 *.exe
@@ -241,3 +266,6 @@ go.work*
 listener
 metrics.db
 all
+
+# e2e harness output (logs, artifacts, saved metrics dbs)
+.e2e/
