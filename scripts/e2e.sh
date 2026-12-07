@@ -176,13 +176,25 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 [ -n "$RUN_ID" ] || fail "dispatched run did not appear within 60s"
-RUN_URL=$(gh run view "$RUN_ID" --json url -q .url)
+# A just-listed run can 404 on `gh run view` for a few seconds while the API
+# catches up (observed 2026-12-07), so the first lookup retries.
+RUN_URL=""
+for _ in $(seq 1 15); do
+  RUN_URL=$(gh run view "$RUN_ID" --json url -q .url 2>/dev/null || echo "")
+  [ -n "$RUN_URL" ] && break
+  sleep 2
+done
+if [ -z "$RUN_URL" ]; then
+  gh run cancel "$RUN_ID" >/dev/null 2>&1 || true
+  fail "run $RUN_ID not viewable after 30s — cancelled"
+fi
 log "run $RUN_ID started: $RUN_URL"
 
 # ── Wait for completion ──────────────────────────────────────────────────
 DEADLINE=$((SECONDS + ${E2E_TIMEOUT:-1800}))
 while :; do
-  STATUS=$(gh run view "$RUN_ID" --json status -q .status)
+  # Transient API errors leave STATUS empty; the loop just polls again.
+  STATUS=$(gh run view "$RUN_ID" --json status -q .status 2>/dev/null || echo "")
   if [ "$STATUS" = "completed" ]; then
     break
   fi
@@ -190,8 +202,8 @@ while :; do
     gh run cancel "$RUN_ID" >/dev/null 2>&1 || true
     fail "run did not complete within ${E2E_TIMEOUT:-1800}s — cancelled. $RUN_URL"
   fi
-  DONE=$(gh run view "$RUN_ID" --json jobs -q '[.jobs[] | select(.status == "completed")] | length')
-  TOTAL=$(gh run view "$RUN_ID" --json jobs -q '.jobs | length')
+  DONE=$(gh run view "$RUN_ID" --json jobs -q '[.jobs[] | select(.status == "completed")] | length' 2>/dev/null || echo "?")
+  TOTAL=$(gh run view "$RUN_ID" --json jobs -q '.jobs | length' 2>/dev/null || echo "?")
   log "in progress — ${DONE}/${TOTAL} jobs completed ($((SECONDS))s elapsed)"
   sleep 15
 done
@@ -215,14 +227,38 @@ PEAK="${PEAK:-0}"
 MAX_RUNNERS=$(awk '/^[[:space:]]*max_runners:/ {print $2}' "$ROOT/config.yaml")
 echo "  peak concurrent runner containers: $PEAK (config max_runners: ${MAX_RUNNERS:-?})"
 if [ -n "$MAX_RUNNERS" ] && [ "$PEAK" -gt "$MAX_RUNNERS" ]; then
-  log "WARNING: peak container count exceeded max_runners — the scaler over-provisioned (likely the uncapped reconcile loop)"
+  log "WARNING: peak container count exceeded max_runners — the scaler over-provisioned past its local cap"
 fi
+DEFERRED=$(grep -c 'msg="job deferred: at max_runners"' "$RUN_DIR/gh-proxy.log" 2>/dev/null || true)
+echo "  jobs deferred at max_runners (broker over-assigned): ${DEFERRED:-0}"
 
 echo
 log "runner assignments (from local listener log):"
 grep '"job started"' "$RUN_DIR/gh-proxy.log" 2>/dev/null \
   | sed -E 's/.*runner_name=([^ ]+).*job_display_name=([^ ]+).*/  \2 -> \1/' \
   | sort || echo "  (none recorded)"
+
+echo
+log "job-start gate (from local listener log):"
+# grep -c prints 0 (and exits 1) on no match; || true keeps set -e happy.
+BOUND=$(grep -c 'msg="runner bound"' "$RUN_DIR/gh-proxy.log" 2>/dev/null || true)
+MISROUTED=$(grep 'msg="runner bound"' "$RUN_DIR/gh-proxy.log" 2>/dev/null | grep -c 'misroute=true' || true)
+RESIZED=$(grep 'msg="runner bound"' "$RUN_DIR/gh-proxy.log" 2>/dev/null | grep -c 'resized=true' || true)
+BIND_FAILED=$(grep -c 'msg="runner bind failed"' "$RUN_DIR/gh-proxy.log" 2>/dev/null || true)
+GATE_FAILED=$(grep -c 'msg="gate failed"' "$RUN_DIR/gh-proxy.log" 2>/dev/null || true)
+echo "  runners bound: ${BOUND:-0}  misroute=true: ${MISROUTED:-0}  resized=true: ${RESIZED:-0}  bind failures: ${BIND_FAILED:-0}  gate failures: ${GATE_FAILED:-0}"
+# waited=1.234s / 740ms → milliseconds, for the gate's added job-start latency.
+GATE_WAITS=$(grep 'msg="gate wait"' "$RUN_DIR/gh-proxy.log" 2>/dev/null \
+  | sed -nE 's/.*waited=([0-9.]+)(ms|s|µs).*/\1 \2/p' \
+  | awk '{ms = ($2 == "s") ? $1 * 1000 : ($2 == "ms") ? $1 : $1 / 1000; print int(ms)}' | sort -n)
+if [ -n "$GATE_WAITS" ]; then
+  N=$(echo "$GATE_WAITS" | wc -l | tr -d ' ')
+  MAXW=$(echo "$GATE_WAITS" | tail -1)
+  AVGW=$(echo "$GATE_WAITS" | awk '{s += $1} END {printf "%d", s / NR}')
+  echo "  gate waits: $N  mean ${AVGW}ms  max ${MAXW}ms"
+else
+  echo "  gate waits: none recorded (gate disabled?)"
+fi
 
 echo
 if [ "$CONCLUSION" = "success" ]; then

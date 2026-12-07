@@ -1,8 +1,11 @@
 package state
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestAddAndGetByName(t *testing.T) {
@@ -166,5 +169,160 @@ func TestAllReturnsSnapshot(t *testing.T) {
 	r, _ := s.GetByName(all[0].RunnerName)
 	if r.Profile == "mutated" {
 		t.Error("mutating snapshot should not affect store")
+	}
+}
+
+func TestAssignJobRebindsIdentity(t *testing.T) {
+	s := NewStore()
+	s.AddRunner(&RunnerInfo{
+		RunnerName: "runner-low-cpu-L", Profile: "low-cpu", JobID: "L", JobName: "low-cpu-1",
+		ProvisionedFor: "L", ProvisionedProfile: "low-cpu",
+	})
+
+	if !s.AssignJob("runner-low-cpu-L", "H", "high-cpu-1", "high-cpu") {
+		t.Fatal("AssignJob returned false for a known runner")
+	}
+	r, _ := s.GetByName("runner-low-cpu-L")
+	if r.JobID != "H" || r.JobName != "high-cpu-1" || r.Profile != "high-cpu" {
+		t.Errorf("identity not rebound: %+v", r)
+	}
+	if r.ProvisionedFor != "L" || r.ProvisionedProfile != "low-cpu" {
+		t.Errorf("provisioned-for fields must not change: %+v", r)
+	}
+	if r.Status != StatusBusy || r.StartedAt.IsZero() {
+		t.Errorf("AssignJob should mark busy and set StartedAt: %+v", r)
+	}
+	if s.AssignJob("nope", "x", "y", "z") {
+		t.Error("AssignJob should return false for an unknown runner")
+	}
+}
+
+func TestWaitBoundBlocksUntilBind(t *testing.T) {
+	s := NewStore()
+	s.AddRunner(&RunnerInfo{RunnerName: "r1"})
+
+	got := make(chan BindResult, 1)
+	go func() {
+		res, err := s.WaitBound(context.Background(), "r1")
+		if err != nil {
+			t.Errorf("WaitBound: %v", err)
+		}
+		got <- res
+	}()
+
+	select {
+	case <-got:
+		t.Fatal("WaitBound returned before Bind")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	if !s.Bind("r1", BindResult{JobName: "high-cpu-1", CPUs: "4", Memory: "8g", Resized: true}) {
+		t.Fatal("first Bind should succeed")
+	}
+	select {
+	case res := <-got:
+		if res.JobName != "high-cpu-1" || !res.Resized {
+			t.Errorf("unexpected result %+v", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitBound not released by Bind")
+	}
+
+	// Repeat calls return the stored result at once; a second Bind is a no-op.
+	if s.Bind("r1", BindResult{JobName: "other"}) {
+		t.Error("second Bind should return false")
+	}
+	res, err := s.WaitBound(context.Background(), "r1")
+	if err != nil || res.JobName != "high-cpu-1" {
+		t.Errorf("repeat WaitBound = %+v, %v", res, err)
+	}
+	if !s.IsBound("r1") {
+		t.Error("IsBound should be true after Bind")
+	}
+}
+
+func TestWaitBoundCancellation(t *testing.T) {
+	s := NewStore()
+	s.AddRunner(&RunnerInfo{RunnerName: "r1"})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := s.WaitBound(ctx, "r1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err=%v, want DeadlineExceeded", err)
+	}
+	if _, err := s.WaitBound(context.Background(), "nope"); !errors.Is(err, ErrUnknownRunner) {
+		t.Errorf("err=%v, want ErrUnknownRunner", err)
+	}
+}
+
+func TestRemoveReleasesWaiterWithError(t *testing.T) {
+	s := NewStore()
+	s.AddRunner(&RunnerInfo{RunnerName: "r1"})
+	got := make(chan BindResult, 1)
+	go func() {
+		res, _ := s.WaitBound(context.Background(), "r1")
+		got <- res
+	}()
+	time.Sleep(10 * time.Millisecond)
+	s.Remove("r1")
+	select {
+	case res := <-got:
+		if res.Err == "" {
+			t.Error("waiter released by Remove should carry an error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Remove did not release the waiter")
+	}
+	if s.Bind("r1", BindResult{}) {
+		t.Error("Bind after Remove should return false")
+	}
+}
+
+func TestReserveCapacity(t *testing.T) {
+	s := NewStore()
+	s.AddRunner(&RunnerInfo{RunnerName: "a", AllocatedCPUs: "4", AllocatedMemory: "8g"})
+	s.AddRunner(&RunnerInfo{RunnerName: "b", AllocatedCPUs: "1", AllocatedMemory: "2g"})
+	capacity := Capacity{NanoCPUs: 6e9, MemoryBytes: 12 << 30}
+
+	if c, m := s.AllocatedTotal(); c != 5e9 || m != 10<<30 {
+		t.Fatalf("AllocatedTotal = %d, %d", c, m)
+	}
+
+	// Growing b to 4 CPU would take the total to 8 > 6: must wait.
+	ok, changed, err := s.Reserve("b", "4", "8g", capacity)
+	if err != nil || ok || changed == nil {
+		t.Fatalf("Reserve over capacity = ok=%v changed=%v err=%v", ok, changed != nil, err)
+	}
+
+	// Shrinking a frees room and wakes the waiter.
+	if ok, _, err := s.Reserve("a", "1", "2g", capacity); !ok || err != nil {
+		t.Fatalf("shrink must always fit: ok=%v err=%v", ok, err)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("allocation change did not close the changed channel")
+	}
+
+	if ok, _, err := s.Reserve("b", "4", "8g", capacity); !ok || err != nil {
+		t.Fatalf("Reserve after shrink: ok=%v err=%v", ok, err)
+	}
+	r, _ := s.GetByName("b")
+	if r.AllocatedCPUs != "4" || r.AllocatedMemory != "8g" {
+		t.Errorf("allocation not recorded: %+v", r)
+	}
+
+	// Zero capacity means unlimited.
+	if ok, _, _ := s.Reserve("a", "64", "512g", Capacity{}); !ok {
+		t.Error("unlimited capacity must always fit")
+	}
+
+	// Rollback restores the old allocation.
+	s.SetAllocation("a", "1", "2g")
+	if c, _ := s.AllocatedTotal(); c != 5e9 {
+		t.Errorf("after rollback total CPU = %d, want 5e9", c)
+	}
+
+	if _, _, err := s.Reserve("nope", "1", "1g", capacity); !errors.Is(err, ErrUnknownRunner) {
+		t.Errorf("err=%v, want ErrUnknownRunner", err)
 	}
 }

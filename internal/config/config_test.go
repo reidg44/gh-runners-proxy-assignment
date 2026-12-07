@@ -3,7 +3,9 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 const validYAML = `
@@ -256,5 +258,78 @@ proxy:
 
 	if cfg.Adaptive.Enabled {
 		t.Error("expected adaptive.enabled = false when section omitted")
+	}
+}
+
+func TestLoadGateDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Gate.Enabled {
+		t.Error("gate should be off when the section is missing")
+	}
+	if cfg.Gate.ListenAddr != DefaultGateListenAddr || cfg.Gate.WaitTimeout != DefaultGateWaitTimeout {
+		t.Errorf("gate defaults = %+v", cfg.Gate)
+	}
+	if c, m := cfg.Capacity(); c != 0 || m != 0 {
+		t.Errorf("Capacity() = %d, %d; want unlimited (0, 0) without host_capacity", c, m)
+	}
+}
+
+func TestLoadGateConfig(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML+`
+gate:
+  enabled: true
+  listen_addr: ":9091"
+  wait_timeout: 90s
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Gate.Enabled || cfg.Gate.ListenAddr != ":9091" || cfg.Gate.WaitTimeout != 90*time.Second {
+		t.Errorf("gate = %+v", cfg.Gate)
+	}
+}
+
+func withHostCapacity(cpus, memory string) string {
+	return strings.Replace(validYAML, `  work_folder: "_work"`, `  work_folder: "_work"
+  host_capacity:
+    cpus: "`+cpus+`"
+    memory: "`+memory+`"`, 1)
+}
+
+func TestLoadHostCapacity(t *testing.T) {
+	cfg, err := Load(writeConfig(t, withHostCapacity("8", "16g")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, m := cfg.Capacity(); c != 8e9 || m != 16<<30 {
+		t.Errorf("Capacity() = %d, %d", c, m)
+	}
+}
+
+func TestLoadHostCapacityRejectsProfilesThatDontFit(t *testing.T) {
+	cases := map[string]string{
+		"cpu below profile":    withHostCapacity("2", "16g"),
+		"memory below profile": withHostCapacity("8", "4g"),
+		"max_cpus above": strings.Replace(withHostCapacity("6", "16g"),
+			`match_patterns: ["high-cpu*"]`, `match_patterns: ["high-cpu*"]
+    max_cpus: "8"`, 1),
+		"unparseable": withHostCapacity("lots", "16g"),
+	}
+	for name, yaml := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, yaml)); err == nil {
+				t.Error("expected a validation error")
+			}
+		})
+	}
+}
+
+func TestLoadRejectsUnparseableProfileUnits(t *testing.T) {
+	yaml := strings.Replace(validYAML, `memory: "2g"`, `memory: "two gigs"`, 1)
+	if _, err := Load(writeConfig(t, yaml)); err == nil {
+		t.Error("expected an error for an unparseable profile memory")
 	}
 }

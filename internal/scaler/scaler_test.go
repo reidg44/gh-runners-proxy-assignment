@@ -4,25 +4,39 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/actions/scaleset"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/classifier"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/config"
+	"github.com/reidg44/gh-runners-proxy-assignment/internal/runner"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/state"
 )
 
 // mockSessionClient simulates the scaleset message session. When its messages
 // are drained it cancels the run context, ending the scaler loop.
 type mockSessionClient struct {
-	messages []*scaleset.RunnerScaleSetMessage
-	index    int
-	deleted  []int
-	cancel   context.CancelFunc
+	messages   []*scaleset.RunnerScaleSetMessage
+	index      int
+	deleted    []int
+	capacities []int // maxCapacity of every GetMessage call
+	cancel     context.CancelFunc
+	// beforeCancel, when set, runs once the messages are drained and before
+	// the run context is cancelled, so tests can wait for background work
+	// that needs a live context.
+	beforeCancel func()
 }
 
 func (m *mockSessionClient) GetMessage(ctx context.Context, lastMessageID int, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error) {
+	m.capacities = append(m.capacities, maxCapacity)
 	if m.index >= len(m.messages) {
+		if m.beforeCancel != nil {
+			m.beforeCancel()
+			m.beforeCancel = nil
+		}
 		if m.cancel != nil {
 			m.cancel()
 		}
@@ -54,10 +68,15 @@ func (m *mockJITGenerator) GenerateJitRunnerConfig(ctx context.Context, setting 
 	}, nil
 }
 
-// mockProvisioner tracks container lifecycle.
+// mockProvisioner tracks container lifecycle. mu guards the slices because
+// bind/resize and cleanup run in scaler goroutines.
 type mockProvisioner struct {
-	started []startCall
-	stopped []string
+	mu        sync.Mutex
+	started   []startCall
+	stopped   []string
+	updates   []updateCall
+	updateErr error
+	peakLive  int // most containers started and not yet stopped at once
 }
 
 type startCall struct {
@@ -65,19 +84,42 @@ type startCall struct {
 	profile  string
 	jitCfg   string
 	proxyURL string
+	gate     *runner.GateParams
 }
 
-func (m *mockProvisioner) StartRunner(ctx context.Context, name string, profile *config.Profile, jitConfig string, proxyURL string) (string, string, error) {
+type updateCall struct {
+	containerID string
+	nanoCPUs    int64
+	memoryBytes int64
+}
+
+func (m *mockProvisioner) StartRunner(ctx context.Context, name string, profile *config.Profile, jitConfig string, proxyURL string, gate *runner.GateParams) (string, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.started = append(m.started, startCall{
 		name:     name,
 		profile:  profile.CPUs,
 		jitCfg:   jitConfig,
 		proxyURL: proxyURL,
+		gate:     gate,
 	})
+	m.peakLive = max(m.peakLive, len(m.started)-len(m.stopped))
 	return fmt.Sprintf("container-%s", name), fmt.Sprintf("172.18.0.%d", len(m.started)+1), nil
 }
 
+func (m *mockProvisioner) UpdateResources(ctx context.Context, containerID string, nanoCPUs, memoryBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updateErr != nil {
+		return m.updateErr
+	}
+	m.updates = append(m.updates, updateCall{containerID, nanoCPUs, memoryBytes})
+	return nil
+}
+
 func (m *mockProvisioner) StopRunner(ctx context.Context, containerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.stopped = append(m.stopped, containerID)
 	return nil
 }
@@ -111,7 +153,11 @@ func zeroStats() *scaleset.RunnerScaleSetStatistic {
 // messages are drained.
 func runScaler(t *testing.T, session *mockSessionClient, jitGen *mockJITGenerator, prov *mockProvisioner, store *state.Store) {
 	t.Helper()
-	cfg := testConfig()
+	runScalerWithConfig(t, testConfig(), session, jitGen, prov, store)
+}
+
+func runScalerWithConfig(t *testing.T, cfg *config.Config, session *mockSessionClient, jitGen *mockJITGenerator, prov *mockProvisioner, store *state.Store) {
+	t.Helper()
 	s := New(Options{
 		SessionClient: session,
 		JITGenerator:  jitGen,
@@ -363,5 +409,160 @@ func TestReconcileRunnerCount(t *testing.T) {
 	// can't collide on Docker container names.
 	if prov.started[0].name == prov.started[1].name {
 		t.Errorf("synthetic runner names collide: %q", prov.started[0].name)
+	}
+}
+
+// TestGetMessageSendsTotalCapacity pins the X-ScaleSetMaxCapacity value to
+// the scale set's total max_runners, as the SDK's own listener does. Sending
+// the remaining capacity (max - active) sends 0 when every slot is busy, and
+// the broker then withholds JobStarted until a completion or the long-poll
+// timeout — which stalls every job held at the job-start gate.
+func TestGetMessageSendsTotalCapacity(t *testing.T) {
+	store := state.NewStore()
+	for i := range testConfig().Runner.MaxRunners {
+		store.AddRunner(&state.RunnerInfo{RunnerName: fmt.Sprintf("runner-%d", i)})
+	}
+	session := &mockSessionClient{messages: []*scaleset.RunnerScaleSetMessage{
+		{MessageID: 1, Statistics: zeroStats()},
+	}}
+
+	runScaler(t, session, &mockJITGenerator{}, &mockProvisioner{}, store)
+
+	if len(session.capacities) == 0 {
+		t.Fatal("GetMessage never called")
+	}
+	for i, c := range session.capacities {
+		if c != testConfig().Runner.MaxRunners {
+			t.Errorf("GetMessage call %d maxCapacity=%d, want total max_runners %d (all slots busy must not send 0)", i, c, testConfig().Runner.MaxRunners)
+		}
+	}
+}
+
+func assigned(id, name string) *scaleset.JobAssigned {
+	return &scaleset.JobAssigned{JobMessageBase: scaleset.JobMessageBase{JobDisplayName: name, JobID: id}}
+}
+
+func (m *mockProvisioner) startedNames() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	names := make([]string, len(m.started))
+	for i, sc := range m.started {
+		names[i] = sc.name
+	}
+	return names
+}
+
+// TestJobAssignedDefersAtMaxRunners pins local admission control: the broker
+// can assign past X-ScaleSetMaxCapacity (observed live: 8 assignments with a
+// capacity of 6), so jobs beyond max_runners wait for a free slot instead of
+// getting a container, and the oldest deferred job gets the next slot.
+func TestJobAssignedDefersAtMaxRunners(t *testing.T) {
+	cfg := testConfig()
+	cfg.Runner.MaxRunners = 2
+	prov := &mockProvisioner{}
+	store := state.NewStore()
+
+	admitted := make(chan struct{})
+	go func() {
+		for len(prov.startedNames()) < 3 {
+			time.Sleep(time.Millisecond)
+		}
+		close(admitted)
+	}()
+
+	session := &mockSessionClient{
+		messages: []*scaleset.RunnerScaleSetMessage{
+			{
+				MessageID:  1,
+				Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 3},
+				JobAssignedMessages: []*scaleset.JobAssigned{
+					assigned("job-1", "low-cpu-1"),
+					assigned("job-2", "low-cpu-2"),
+					assigned("job-3", "high-cpu"),
+				},
+			},
+			{
+				MessageID:  2,
+				Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+				JobCompletedMessages: []*scaleset.JobCompleted{{
+					Result:         "success",
+					RunnerName:     "runner-low-cpu-job-1",
+					JobMessageBase: scaleset.JobMessageBase{JobDisplayName: "low-cpu-1", JobID: "job-1"},
+				}},
+			},
+		},
+		beforeCancel: func() {
+			select {
+			case <-admitted:
+			case <-time.After(5 * time.Second):
+			}
+		},
+	}
+
+	runScalerWithConfig(t, cfg, session, &mockJITGenerator{}, prov, store)
+
+	want := []string{"runner-low-cpu-job-1", "runner-low-cpu-job-2", "runner-high-cpu-job-3"}
+	got := prov.startedNames()
+	if len(got) != len(want) {
+		t.Fatalf("started %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("start %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if prov.peakLive > 2 {
+		t.Errorf("peak live containers=%d, want <= max_runners 2", prov.peakLive)
+	}
+	if n := store.ActiveCount(); n != 2 {
+		t.Errorf("ActiveCount=%d, want 2", n)
+	}
+}
+
+// TestReconcileCappedAtMaxRunners: a Statistics deficit never provisions
+// past max_runners.
+func TestReconcileCappedAtMaxRunners(t *testing.T) {
+	cfg := testConfig()
+	cfg.Runner.MaxRunners = 2
+	prov := &mockProvisioner{}
+	session := &mockSessionClient{messages: []*scaleset.RunnerScaleSetMessage{
+		{MessageID: 1, Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 5}},
+	}}
+
+	runScalerWithConfig(t, cfg, session, &mockJITGenerator{}, prov, state.NewStore())
+
+	if n := len(prov.startedNames()); n != 2 {
+		t.Errorf("reconcile started %d runners, want 2 (max_runners)", n)
+	}
+}
+
+// TestReconcileSkipsPendingJobWithRunner: when a runner took another job,
+// the job it was provisioned for is still pending but its runner name is
+// taken, so reconcile must provision a uniquely named runner instead of
+// reusing (and colliding on) that name.
+func TestReconcileSkipsPendingJobWithRunner(t *testing.T) {
+	prov := &mockProvisioner{}
+	store := state.NewStore()
+	session := &mockSessionClient{messages: []*scaleset.RunnerScaleSetMessage{
+		{
+			MessageID:  1,
+			Statistics: &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 2},
+			JobAssignedMessages: []*scaleset.JobAssigned{
+				assigned("job-1", "low-cpu-1"),
+			},
+		},
+	}}
+
+	runScaler(t, session, &mockJITGenerator{}, prov, store)
+
+	got := prov.startedNames()
+	if len(got) != 2 {
+		t.Fatalf("started %v, want 2 runners", got)
+	}
+	if got[1] == got[0] {
+		t.Errorf("reconcile reused runner name %q", got[1])
+	}
+	if !strings.HasPrefix(got[1], "runner-low-cpu-reconcile-") {
+		t.Errorf("reconcile runner = %q, want a synthetic runner-low-cpu-reconcile-* name", got[1])
 	}
 }

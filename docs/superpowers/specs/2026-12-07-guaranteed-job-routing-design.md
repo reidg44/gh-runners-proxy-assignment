@@ -1,6 +1,6 @@
 # Guaranteed Job Routing — Design Spec
 
-- **Status:** Proposed (not implemented)
+- **Status:** Implemented (2026-12-07) — see §11 for where the code differs from this design
 - **Date:** 2026-12-07
 - **Scope:** `internal/scaler`, `internal/runner`, `internal/state`, `internal/proxy` (new gate listener), `config.yaml`, e2e workflows
 
@@ -337,3 +337,29 @@ Recovery after a listener restart (rebuilding state from Docker labels) is **out
 - GitHub Docs, "Running scripts before or after a job": `ACTIONS_RUNNER_HOOK_JOB_STARTED`, absolute path, no built-in timeout, nonzero exit fails the job, output under **Set up runner**. <https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts>
 - Runs: `28975485946`, `28976098632` (correct routing at `max_runners=10`), `29021051483` (17% misroute at `max_runners=6`), `29044958217` (MITM probe against real GitHub)
 - `docs/superpowers/specs/2026-04-06-adaptive-resource-scaling-design.md`
+
+## 11. Implementation notes (deviations from the design)
+
+- **`runner.host_capacity` is opt-in, with no default from `docker info`.** §6.4 proposed defaulting capacity to Docker's CPUs and memory and validating every profile against it. With the shipped config that fails at startup (`high-cpu` is `8g` and `max_memory: 16g` on a 7.75GiB VM), and even if it loaded, the sum of limits (5×2g + 8g = 18g at `max_runners: 6`) is already over a 7.75g cap, so every growing bind would wait and then fail. Profile limits here are ceilings, not reservations. So the cap applies only when `host_capacity` is set. What is always checked at startup is the hard Docker limit: a profile's `cpus`/`max_cpus` above the CPUs `docker info` reports is an error (Docker rejects it: "range of CPUs is from 0.01 to 12.00").
+- **Every gate failure is `503`** with the reason in the body (`timeout waiting for JobStarted`, `timeout waiting for host capacity`, `resizing container: …`, `listener shutting down`, `runner removed before its job was bound`). Bad token or unknown runner is `403`; a bad body is `400`.
+- **The hook's curl timeout is `wait_timeout + 15s`**, so the gate's own `503` reaches the job log instead of a bare curl timeout.
+- **Identity is rebound even with the gate off** (`gate.enabled: false`): `JobStarted` updates `JobID`/`JobName`/`Profile`, so §3.6 attribution is fixed in both modes. Without the gate, the metrics record keeps the limits the container really had.
+- **Rebinding is split in two.** The identity rebind (`AssignJob`) is synchronous in the message loop, and the resize plus `Bind` run in a goroutine. Completion cleanup waits for an in-flight bind (`awaitBind`) before collecting metrics, so a record never mixes the old allocation with the new job.
+- **Binds use the run context**, so shutdown ends capacity waits at once (the held job fails with `listener shutting down`) instead of holding `Run` open for `wait_timeout`.
+- **Open question 1 answered, and it forced a change outside the gate.** In the first 60-job stress run (2026-12-07), jobs waited 35-45s at the gate and only ~3 of 6 slots were in use. `JobStarted` only ever arrived bundled with another job's `JobCompleted`, or after a ~50s long-poll timeout. The cause: the scaler sent `max_runners − active` as `X-ScaleSetMaxCapacity`, which is 0 when every slot is busy, and the broker then holds back all messages. Jobs held at the gate can't complete, so they all waited out the timeout. The scaler now sends the total `max_runners`, as the SDK's own `listener.Run` does.
+- **Local `max_runners` cap.** After the capacity change, the broker assigned 8 jobs against a capacity of 6 at startup, and 8 containers ran at once. The header is a hint, not a limit: the SDK's own example scaler also caps locally (`min(maxRunners, minRunners+count)` in `examples/dockerscaleset/scaler.go`). The scaler now defers jobs assigned while every slot is busy and provisions them as slots free up. The Statistics reconcile is capped the same way.
+- **Known latency cost: last-slot gate waits.** At saturation, the runner that fills the last slot often waits 12-23s at the gate: the broker holds its `JobStarted` until the next completion (11 of 60 waits over 10s; mean 3.4s, median under 1s). Sending `max_runners + 1` as the header did not help (14 waits over 10s, mean 4.7s, and the broker over-assigned more: 53 deferrals against 21), so it was reverted. Jobs still get correct limits; only their start is delayed.
+- **`host_capacity` validation also covers each profile's baseline** `cpus`/`memory`, not only `max_*`.
+
+## 12. Verification results (2026-12-07)
+
+| Test | Run | Result |
+|---|---|---|
+| `test-case-10` | 47905446785 | Pass. Gate waits: mean 1.3s, max 4.5s |
+| `test-stress` 60 jobs / 6 high-cpu, #1 | 47905713051 | Pass. 0 limit mismatches. 2 misroutes resized (1/2g ↔ 4/8g). Peak 8 containers, which led to the local cap |
+| `test-stress` #2 (with local cap) | 47908298642 | Pass. 0 mismatches. Peak 6 containers. 21 jobs deferred |
+| `test-stress` #3 (`max_runners + 1` header experiment, reverted) | 47911121211 | Pass. 0 mismatches. Peak 6 containers |
+| `test-adaptive-scaling` | 47917111517 | Pass. 2 phase-2 runners resized at bind to their adjusted limits |
+| Gate failure path | 47917494360 | Pass. Listener frozen, then killed with SIGKILL while the hook's request was open. The job failed in "Set up runner" with `gh-proxy gate failed: curl: (52) Empty reply from server`. Every workflow step was skipped |
+
+The failure path was run by hand: the proxy and the listener ran as separate processes (`cmd/proxy` + `cmd/listener`), so the runner could still reach GitHub after the listener died.
