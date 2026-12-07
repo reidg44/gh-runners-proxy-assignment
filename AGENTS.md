@@ -87,5 +87,5 @@ Manual verification (when not using the harness): check the `summary` job's GitH
 ## Environment
 
 - **Go version** — `go 1.27.3` in `go.mod` (raised by `scaleset` v0.5.0) (uses `GOTOOLCHAIN=auto` to auto-download)
-- **Key dependencies** — `github.com/actions/scaleset v0.5.0`, `github.com/docker/docker v28.5.2`, `github.com/spf13/cobra`, `gopkg.in/yaml.v3`
+- **Key dependencies** — `github.com/actions/scaleset v0.5.0`, `github.com/moby/moby/client v0.6.3` + `github.com/moby/moby/api v1.57.0` (the Docker SDK's module paths since Moby v29; `github.com/docker/docker` stopped at v28.5.2 and carries daemon-side advisories with no fix), `github.com/spf13/cobra`, `gopkg.in/yaml.v3`
 - **Prek** — Configured via `.pre-commit-config.yaml` with betterleaks (secret scanning) and standard hooks (trailing whitespace, YAML validation, large file check). Install: `prek install` (don't blindly `prek autoupdate`: it picks betterleaks v2 release candidates). Run manually: `prek run --all-files`.

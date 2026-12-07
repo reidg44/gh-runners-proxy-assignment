@@ -8,9 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/dockerutil"
 )
 
@@ -94,17 +93,17 @@ func (c *DockerCollector) collectMemory(ctx context.Context, containerID string)
 
 // execRead runs `cat path` inside the container and returns the output as a string.
 func (c *DockerCollector) execRead(ctx context.Context, containerID, path string) (string, error) {
-	execCfg := container.ExecOptions{
+	execCfg := client.ExecCreateOptions{
 		Cmd:          []string{"cat", path},
 		AttachStdout: true,
 		AttachStderr: true,
 	}
-	execID, err := c.docker.ContainerExecCreate(ctx, containerID, execCfg)
+	execID, err := c.docker.ExecCreate(ctx, containerID, execCfg)
 	if err != nil {
 		return "", fmt.Errorf("exec create: %w", err)
 	}
 
-	resp, err := c.docker.ContainerExecAttach(ctx, execID.ID, container.ExecAttachOptions{})
+	resp, err := c.docker.ExecAttach(ctx, execID.ID, client.ExecAttachOptions{})
 	if err != nil {
 		return "", fmt.Errorf("exec attach: %w", err)
 	}
@@ -115,7 +114,7 @@ func (c *DockerCollector) execRead(ctx context.Context, containerID, path string
 	var stdout, stderr bytes.Buffer
 	_, _ = stdcopy.StdCopy(&stdout, &stderr, resp.Reader)
 
-	inspect, err := c.docker.ContainerExecInspect(ctx, execID.ID)
+	inspect, err := c.docker.ExecInspect(ctx, execID.ID, client.ExecInspectOptions{})
 	if err != nil {
 		return "", fmt.Errorf("exec inspect: %w", err)
 	}

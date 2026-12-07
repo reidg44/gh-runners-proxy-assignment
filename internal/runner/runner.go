@@ -9,10 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/config"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/dockerutil"
 	"github.com/reidg44/gh-runners-proxy-assignment/internal/units"
@@ -94,8 +93,8 @@ func (p *Provisioner) StartRunner(ctx context.Context, name string, profile *con
 		cmd = fmt.Sprintf("trap 'exit 0' TERM; %s; sleep %d & wait $!", cmd, int(p.postJobGrace.Seconds()))
 	}
 
-	resp, err := p.docker.ContainerCreate(ctx,
-		&container.Config{
+	resp, err := p.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
 			Image: p.image,
 			Cmd:   []string{"bash", "-c", cmd},
 			Env: []string{
@@ -107,39 +106,40 @@ func (p *Provisioner) StartRunner(ctx context.Context, name string, profile *con
 			},
 			User: "runner",
 		},
-		&container.HostConfig{
+		HostConfig: &container.HostConfig{
 			Resources: container.Resources{
 				NanoCPUs: nanoCPUs,
 				Memory:   memoryBytes,
 			},
 		},
-		&network.NetworkingConfig{
+		NetworkingConfig: &network.NetworkingConfig{
 			EndpointsConfig: map[string]*network.EndpointSettings{
 				networkName: {NetworkID: p.networkID},
 			},
 		},
-		nil,
-		name,
-	)
+		Name: name,
+	})
 	if err != nil {
 		return "", "", fmt.Errorf("creating container: %w", err)
 	}
 
-	if err := p.docker.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if _, err := p.docker.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		// Clean up on failure
-		_ = p.docker.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+		_, _ = p.docker.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true})
 		return "", "", fmt.Errorf("starting container: %w", err)
 	}
 
 	// Get container IP
-	inspect, err := p.docker.ContainerInspect(ctx, resp.ID)
+	inspect, err := p.docker.ContainerInspect(ctx, resp.ID, client.ContainerInspectOptions{})
 	if err != nil {
 		return "", "", fmt.Errorf("inspecting container: %w", err)
 	}
 
 	ip := ""
-	if netSettings, ok := inspect.NetworkSettings.Networks[networkName]; ok {
-		ip = netSettings.IPAddress
+	if ns := inspect.Container.NetworkSettings; ns != nil {
+		if ep, ok := ns.Networks[networkName]; ok && ep != nil && ep.IPAddress.IsValid() {
+			ip = ep.IPAddress.String()
+		}
 	}
 
 	p.logger.Info("container started",
@@ -157,11 +157,11 @@ func (p *Provisioner) StartRunner(ctx context.Context, name string, profile *con
 func (p *Provisioner) StopRunner(ctx context.Context, containerID string) error {
 	p.logger.Info("stopping container", "container_id", dockerutil.ShortID(containerID))
 
-	if err := p.docker.ContainerStop(ctx, containerID, container.StopOptions{}); err != nil {
+	if _, err := p.docker.ContainerStop(ctx, containerID, client.ContainerStopOptions{}); err != nil {
 		p.logger.Warn("failed to stop container, forcing removal", "error", err)
 	}
 
-	if err := p.docker.ContainerRemove(ctx, containerID, container.RemoveOptions{Force: true}); err != nil {
+	if _, err := p.docker.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{Force: true}); err != nil {
 		return fmt.Errorf("removing container %s: %w", dockerutil.ShortID(containerID), err)
 	}
 
@@ -192,7 +192,7 @@ func (p *Provisioner) ensureImage(ctx context.Context) error {
 	}
 
 	p.logger.Info("pulling runner image", "image", p.image)
-	reader, err := p.docker.ImagePull(ctx, p.image, image.PullOptions{})
+	reader, err := p.docker.ImagePull(ctx, p.image, client.ImagePullOptions{})
 	if err != nil {
 		return fmt.Errorf("pulling image %s: %w", p.image, err)
 	}
@@ -205,28 +205,26 @@ func (p *Provisioner) ensureImage(ctx context.Context) error {
 
 func (p *Provisioner) ensureNetwork(ctx context.Context) error {
 	// Check if network exists
-	networks, err := p.docker.NetworkList(ctx, network.ListOptions{})
+	networks, err := p.docker.NetworkList(ctx, client.NetworkListOptions{})
 	if err != nil {
 		return fmt.Errorf("listing networks: %w", err)
 	}
-	for _, n := range networks {
+	for _, n := range networks.Items {
 		if n.Name == networkName {
 			p.networkID = n.ID
 			// Inspect to get gateway
-			inspect, err := p.docker.NetworkInspect(ctx, n.ID, network.InspectOptions{})
+			inspect, err := p.docker.NetworkInspect(ctx, n.ID, client.NetworkInspectOptions{})
 			if err != nil {
 				return fmt.Errorf("inspecting network: %w", err)
 			}
-			if len(inspect.IPAM.Config) > 0 {
-				p.gatewayIP = inspect.IPAM.Config[0].Gateway
-			}
+			p.gatewayIP = firstGateway(inspect.Network.IPAM)
 			p.logger.Info("using existing network", "name", networkName, "gateway", p.gatewayIP)
 			return nil
 		}
 	}
 
 	// Create network
-	resp, err := p.docker.NetworkCreate(ctx, networkName, network.CreateOptions{
+	resp, err := p.docker.NetworkCreate(ctx, networkName, client.NetworkCreateOptions{
 		Driver: "bridge",
 	})
 	if err != nil {
@@ -235,14 +233,21 @@ func (p *Provisioner) ensureNetwork(ctx context.Context) error {
 	p.networkID = resp.ID
 
 	// Inspect to get gateway IP
-	inspect, err := p.docker.NetworkInspect(ctx, resp.ID, network.InspectOptions{})
+	inspect, err := p.docker.NetworkInspect(ctx, resp.ID, client.NetworkInspectOptions{})
 	if err != nil {
 		return fmt.Errorf("inspecting new network: %w", err)
 	}
-	if len(inspect.IPAM.Config) > 0 {
-		p.gatewayIP = inspect.IPAM.Config[0].Gateway
-	}
+	p.gatewayIP = firstGateway(inspect.Network.IPAM)
 
 	p.logger.Info("created network", "name", networkName, "id", dockerutil.ShortID(resp.ID), "gateway", p.gatewayIP)
 	return nil
+}
+
+// firstGateway returns the gateway of the network's first IPAM config, or ""
+// when there is none.
+func firstGateway(ipam network.IPAM) string {
+	if len(ipam.Config) > 0 && ipam.Config[0].Gateway.IsValid() {
+		return ipam.Config[0].Gateway.String()
+	}
+	return ""
 }

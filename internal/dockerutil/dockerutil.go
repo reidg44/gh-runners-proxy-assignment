@@ -5,13 +5,14 @@ package dockerutil
 import (
 	"fmt"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
-// NewClient creates a Docker client from the environment with API version
-// negotiation — the one construction every component uses.
+// NewClient creates a Docker client from the environment — the one
+// construction every component uses. API version negotiation is the moby
+// client's default.
 func NewClient() (*client.Client, error) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("creating Docker client: %w", err)
 	}
