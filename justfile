@@ -30,3 +30,19 @@ e2e workflow="test-case-10" *flags="":
 e2e-all:
     just e2e test-case-10
     just e2e test-adaptive-scaling
+
+# AWS: create/update the $50 spend budget with email alerts (needs BUDGET_EMAIL)
+aws-budget:
+    scripts/aws/budget.sh
+
+# AWS: launch a self-terminating EC2 host that runs e2e workflows (default test-case-10)
+aws-up *workflows="":
+    scripts/aws/up.sh {{workflows}}
+
+# AWS: download and summarize a run's results (no id: list runs)
+aws-results run_id="":
+    scripts/aws/results.sh {{run_id}}
+
+# AWS: terminate test hosts (--all also removes role, security group, bucket)
+aws-down *flags="":
+    scripts/aws/down.sh {{flags}}

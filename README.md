@@ -69,6 +69,7 @@ internal/
   state/                   Thread-safe runner state store
   units/                   CPU/memory string parsing and formatting
 scripts/e2e.sh             End-to-end test harness (`just e2e`)
+scripts/aws/               Run the e2e harness on a self-terminating EC2 host (`just aws-up`)
 config.yaml                Job-to-profile mapping configuration
 justfile                   Build, test, lint, run, and e2e recipes
 .github/
@@ -341,6 +342,24 @@ The proxy also logs every HTTPS tunnel with runner identification:
 ```
 CONNECT tunnel runner_name=runner-high-cpu-xxx profile=high-cpu target=github.com:443
 ```
+
+### Running e2e on AWS
+
+`scripts/aws/` runs the same e2e harness on a throwaway EC2 host instead of Docker Desktop, so results reflect Linux networking (the proxy identifies every runner by IP) and real cloud CPUs. Defaults: `us-east-1`, `c8g.2xlarge` (Graviton4, 8 vCPU / 16 GiB) on Spot. The scripts refuse to run unless the credentials belong to `AWS_ACCOUNT_ID` in `.env` (or `EXPECTED_ACCOUNT`).
+
+```bash
+BUDGET_EMAIL=you@example.com just aws-budget   # once: $50/month AWS Budget with email alerts
+just aws-up test-case-10 test-stress:total_jobs=30,high_cpu_count=3
+just aws-results                               # list runs; then: just aws-results <run-id>
+just aws-down                                  # terminate hosts, delete the token parameter (--all: everything but the budget)
+```
+
+Spend guards:
+
+- **Host lifetime.** Each host schedules `shutdown -h +MAX_MINUTES` (default 120) as its first action and launches with shutdown behavior `terminate`, so a forgotten host costs at most about $0.64 at on-demand rates. It also terminates itself as soon as its workflows finish.
+- **Budget.** `up.sh` refuses to launch once the account's month-to-date spend reaches `BUDGET_LIMIT_USD` (default 50). AWS Budgets data lags by up to about 12 hours, so the host lifetime is the real brake; the budget alerts by email at 50%, 80%, 100% actual and 100% forecast. The budget is account-wide, not limited to these resources.
+
+The GitHub token (`GITHUB_TOKEN`, else `gh auth token`) is stored as an SSM SecureString and read by the host at boot; it is never put in user data. The host has no inbound access (egress-only security group); use `aws ssm start-session --target <instance-id>` for a shell. Each run uploads `timeline.csv` (seconds from launch request to packages, build, each e2e start/end), `host.txt`, the e2e logs and the `.e2e/` run directories to `s3://gh-runners-proxy-test-results-<account>/<run-id>/` (expires after 30 days).
 
 ### Running unit tests
 
